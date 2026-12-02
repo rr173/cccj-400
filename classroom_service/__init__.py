@@ -7,10 +7,19 @@
 3. 屏幕可独立切换备份设备；每次切换递增 epoch，旧设备被 fencing，
    只能补送切换前已保存的事实，不能再发起新直播。
 4. 录制锁定后，原索引不可变；能证明锁定前已播放的迟到材料另出补充记录。
+5. 剪辑单是对锁定索引的引用，三方合并不改写原录制；复习版按发布时
+   内容固定、领取时按当前权限整份校验。
 """
 
 from .clock import ClassroomClock, Interval
 from .content import Content
+from .editing import (
+    MergeConflict,
+    MergeResult,
+    Segment,
+    Selection,
+    merge_edit_lists,
+)
 from .events import Event, event_from_dict
 from .service import ClassroomService, ServiceError
 from .index import build_recording_index, index_digest
@@ -23,6 +32,11 @@ __all__ = [
     "Content",
     "Event",
     "event_from_dict",
+    "MergeConflict",
+    "MergeResult",
+    "Segment",
+    "Selection",
+    "merge_edit_lists",
     "ClassroomService",
     "ServiceError",
     "index_digest",

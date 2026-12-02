@@ -103,6 +103,63 @@ class RecordingLocked(Event):
     index_digest: str
 
 
+# ---------------------------------------------------------------------------
+# 复习剪辑单 / 班级可见 / 复习版发布
+#
+# 这些事件都只描述「剪辑」「权限」「发布」，绝不改写原录制事实；
+# 原索引由 DisplayFact 事件投影得到，剪辑操作不会产生新的 DisplayFact。
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class EditListCommitted(Event):
+    """一次成功提交后的剪辑单版本。
+
+    version   剪辑单版本号（从 1 递增）
+    edit_id   稳定的编辑版本标识（内容摘要，供客户端作为下次的出发版本）
+    editor_id 提交者
+    base_edit_id   提交时使用的出发版本；None 表示首次提交（无出发版本）
+    segments  有序片段列表的 JSON：{"segment_id", "selection": {...}}
+    merged    True 表示本次提交相对出发版本做了自动合并（出发版本已落后）
+    """
+
+    version: int
+    edit_id: str
+    editor_id: str
+    base_edit_id: str | None
+    segments: tuple
+    merged: bool
+
+
+@dataclass(frozen=True)
+class RecordAccessSet(Event):
+    """教务给一条原录制记录设置可看的班级名单。
+
+    screen_id + interval_seq + beat 指向锁定索引中的一条记录。
+    classroom_ids 为空表示「仅供编辑使用」；未设置过名单的记录对所有班级可用。
+    granted=False 表示收回权限（保留空名单的语义由 service 解释）。
+    """
+
+    screen_id: str
+    interval_seq: int
+    beat: int
+    classroom_ids: tuple
+    granted: bool
+
+
+@dataclass(frozen=True)
+class ReviewPublished(Event):
+    """把当前剪辑单发布给某个班级。
+
+    裁剪后的片段列表与发布时快照在此固定；领取只按当前权限重新校验，
+    不改动本事件。
+    """
+
+    publish_id: int
+    classroom_id: str
+    edit_id: str
+    segments: tuple
+
+
 _REGISTRY: dict[str, type] = {}
 
 
@@ -150,6 +207,9 @@ def event_from_dict(data: dict) -> Event:
             kwargs[f.name] = Proof.from_dict(raw)
         elif get_origin(hint) is dict:
             kwargs[f.name] = dict(raw)
+        elif get_origin(hint) is tuple:
+            # JSON 没有元组：重放时恢复为不可变 tuple，保证事件不可变。
+            kwargs[f.name] = tuple(raw)
         else:
             kwargs[f.name] = raw
     return cls(**kwargs)
