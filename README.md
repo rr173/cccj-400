@@ -77,6 +77,74 @@ co.student_status("stu-2")                   # 秒数 / 安排 / 达标结果
 顺序与快照，不读当前墙上时间，因此重启前后完全一致。
 
 
+## 作业双评、仲裁与成绩公布流程
+
+实训课后，教务让两名评阅人独立打分，对分歧项安排仲裁，再向作者公布成绩。
+该流程作为 `GradebookCoordinator` 加在现有课堂后端之上：评阅状态写入独立的
+`grading.events.jsonl` 事件日志（同样的追加 fsync 与 `CourseTransaction`
+单行原子批次），课堂服务只用于确认登记时课堂已锁定。身份全部由可信调用方
+作为参数提供（`registrar_id`/`reviewer_id`/`arbitrator_id`/`author_id`），
+服务按身份执行领域规则，不做认证。
+
+| 需求 | 实现位置 | 说明 |
+| --- | --- | --- |
+| 为**已锁定课堂**登记一批作业与评分规则 | `GradebookCoordinator.register_batch` | 经课堂日志确认 `locked`，否则 `CLASSROOM_NOT_LOCKED`；作业编号全局唯一，作者非空，正文非空；每项满分正整数、允许分差非负 |
+| 批次开始评阅后作业/作者/规则固定 | `GradingBatchStarted` + `grading.ItemRule` | 规则摘要 `rule_digest` 落事件；之后没有任何改写规格的入口，指派门禁要求 `grading` 状态 |
+| 两名**不同**评阅人，只看匿名作业与规则 | `assign_reviewers` / `review_view` / `reviewer_tasks` | 视图只有匿名编号 `ANON-nnnn`、去身份正文与评分项（含满分/允许差）；不含作者、另一评阅人及其评分 |
+| 每次有效指派提交**一份完整整数分项评分** | `submit_review` + `ReviewScoreSubmitted` | 必须恰好覆盖全部评分项；拒绝未知项、缺项、非整数（含布尔）与 `[0,满分]` 外分数；每指派至多一份 |
+| 不超差项取平均**向下取整** | `grading.work_projection` | `(a+b)//2`；`abs(a-b) <= tolerance` 判一致，分差恰好等于允许值也算一致 |
+| 超差项由教务另派一人仲裁 | `assign_arbitrator` | 评分对不齐 `SCORE_PAIR_INCOMPLETE`；无争议 `NO_DISPUTED_ITEM`；同一对已有生效仲裁时拒绝重复指派 |
+| 仲裁人看匿名正文与**两份匿名评分**，只定超差项 | `arbitration_view` / `submit_arbitration` | 评分只以「评分单 1/2」出现；提交键必须恰好等于争议项且分数在范围内 |
+| 仲裁时确认依据仍是当时看到的那一对评分 | `grading.pair_token` | 令牌对两条指派编号 + 全部分数 + 规则项取 SHA-256；仲裁提交回传令牌，服务同时核对指派所绑令牌与当前评分对，不符 `ARBITRATION_BASE_STALE` |
+| 作者不能评/仲自己作业；两名评阅人不能仲裁同一份 | 指派校验 + 历史评阅人集合 | 多作者作业命中任一作者即拒（`AUTHOR_CANNOT_PARTICIPATE`）；仲裁人不得是该作业**任何一次**评阅指派的人 |
+| 随时登记/撤销某人与某位作者的回避 | `set_recusal` + `RecusalChanged` | 回避关系按 `(person, author)` 维护当前态与历史；可先于作业登记 |
+| 新增回避使涉及指派**立即失效**，已交评分/仲裁不再采用 | 同批 `AppointmentInvalidated` 级联事件 | 命中回避的评阅/仲裁指派记 `RECUSAL_ADDED`；仲裁所绑评分对中任一评阅失效则连带记 `BASE_PAIR_BROKEN`，与回避变更同一条原子批次 |
+| 失效时保留另一名有效评阅人的评分 | 投影只取每个槽位最新且 `active` 的指派及其评分 | 例如槽位 1 失效后 RA-4（槽位 2）评分原样参与新评分对 |
+| 旧仲裁作废，**即使替补打出完全相同分数** | 令牌含指派编号；替补是新 `RA-n` | 新对令牌必然不同；旧 `AR-n` 已失效，不能补交/沿用，必须为新对另派仲裁 |
+| 撤销回避只恢复未来资格 | `set_recusal(active=False)` | 不复活任何旧指派；旧 `RA/AR` 编号的迟到提交仍按 `APPOINTMENT_INVALIDATED` 拒绝（测试覆盖重启后仍拒绝） |
+| 全部定分后公布分项与总分 | `publish_grades` + `GradePublished` | 任一项未定分拒绝（`SCORES_NOT_FINAL`）；公布时快照分项/总分与每项依据链 |
+| 只有作者能领取；成绩不披露评阅/仲裁身份 | `claim_grades` + `grading.grade_report` | 多作者中任一作者可领；报告仅含发布编号、作业号/匿名号、分项分数与满分、总分 |
+| 采用的评分/仲裁后来失效 → 原发布编号立即停止领取 | `grading.check_publication_basis`，领取时实时校验 | 沿依据链展开（仲裁还校验其评分对两条评阅）；失效即 `PUBLICATION_STOPPED` 并写拒绝审计，`author_publications` 同步标 `claimable=false` |
+| 教务核对历次发布所依据的评分/裁决及失效原因 | `publication_history` / `work_status` / `publication_record` | 每次发布的 `basis` 项→来源指派，以及每条依据当前状态与 `reason_code/detail`（命中哪条回避、被打破的令牌） |
+| 重新定分后另行公布，新成绩使用新编号 | 再次 `publish_grades` | `PG-n` 全局递增、失败不占号；旧编号保持停止，新旧发布各自留痕 |
+| 回避更正与提交/公布/领取交错看到完整状态 | `GradebookCoordinator._lock` + RLock 串行 | 每条命令的级联效果在同一原子行；读投影也在锁内；并发读线程与级联写交错后重放状态一致（有测试） |
+| 重启继续未完成作业并保留确认状态 | `_reload` 重放 + `EventStore.load` 截断行忽略 | 批次、指派、评分、仲裁、失效原因、发布编号全部来自日志；新进程可直接续交/续裁/公布/领取 |
+| 可复跑操作示例 | `examples/grading_demo.py` | 运行段演完整剧情并内置断言；`--replay` 新进程续跑 HW-03/HW-04；两次独立运行三份日志逐字节一致 |
+
+```python
+gb = GradebookCoordinator(EventStore("./data/grading.events.jsonl"), classroom_factory)
+gb.register_batch("registrar", "C-301", "B-2025-FINAL", [
+    {"work_id": "HW-01", "authors": ["stu-1"],
+     "body": "已经去掉身份的作业正文……"},
+], [
+    {"item_id": "theory", "label": "理论题", "max_score": 40, "tolerance": 4},
+    {"item_id": "practice", "label": "实践题", "max_score": 60, "tolerance": 6},
+])
+gb.start_batch("registrar", "B-2025-FINAL")
+
+gb.assign_reviewers("registrar", "HW-01", "rev-a", "rev-b")   # RA-1 / RA-2
+gb.submit_review("rev-a", "RA-1", {"theory": 30, "practice": 50})
+gb.submit_review("rev-b", "RA-2", {"theory": 32, "practice": 58})
+# theory 差 2 -> (30+32)//2 = 31；practice 差 8 > 6 -> 争议
+a = gb.assign_arbitrator("registrar", "HW-01", "arb-1")       # AR-1，绑 pair_token
+view = gb.arbitration_view("arb-1", a["arbitration_id"])      # 匿名正文 + 两份匿名评分
+gb.submit_arbitration("arb-1", "AR-1", view["pair_token"], {"practice": 55})
+pub = gb.publish_grades("registrar", "HW-01")                # PG-1，总分 86
+gb.claim_grades("stu-1", pub["publication_id"])               # 作者领取，无 grader 身份
+
+# 回避更正（多作者命中任一位即级联）；替补与重新仲裁/公布见 examples/grading_demo.py
+gb.set_recusal("registrar", "rev-c", "stu-3", active=True)
+gb.assign_substitute_reviewer("registrar", "HW-02", "rev-e")  # 新 RA 编号
+```
+
+评阅流程的落盘产物为 `grading.events.jsonl`（权威事件，含原子批次行）与
+`grading.events.jsonl.rejected.jsonl`（被拒命令审计）；课堂锁定状态仍以
+`<课堂号>.events.jsonl` 为准。示例剧情中的关键编号链：HW-01 走
+`RA-1/RA-2 → AR-1 → PG-1`；HW-02 走 `RA-3/RA-4 → AR-2 → PG-2`，
+回避后 `RA-3/AR-2` 失效、替补 `RA-5`（相同分数也产生新令牌）、
+新仲裁 `AR-3`、新发布 `PG-3`；重启续跑产生 `PG-4/PG-5`。
+
+
 ## 目录结构
 
 ```
@@ -91,15 +159,18 @@ classroom_service/
   attendance.py 出勤秒数结算（凭证 ∩ running ∩ [开场,锁定]，区间并集去重）
   makeup.py     补课值对象、课程状态、课程达标判定与候补调度（纯函数）
   course.py     补课协调器：课程设置/凭证/申请/订位/开场，事件重放与原子批次
+  grading.py    作业评阅值对象、评阅状态投影、平均分取整、争议/令牌与依据链校验（纯函数）
+  gradebook.py  评阅协调器：批次登记/双评/仲裁/回避级联/公布领取，事件重放与原子批次
   playback.py   确定性回放转录、时间线、区间角色标注
   sim.py        模拟设备与可延迟送达的网络
   demo.py       端到端剧情演示（双屏、两个暂停周期）
   repro_check.py 两次独立运行 + 隔离模式重放的摘要比对
-  tests/        70 个单元测试（含合并冲突、权限、并发、补课与中断恢复）
+  tests/        96 个单元测试（含合并冲突、权限、并发、补课、评阅仲裁、回避级联与中断恢复）
 examples/
   quickstart.py 最小 API 用法
   review_merge_demo.py 复习剪辑单：合并、发布、权限调整、重启重放
   makeup_demo.py 教务视角：补课申请、候补订位、达标递补、课后更正、重启重放
+  grading_demo.py 评阅视角：双评、仲裁令牌、回避失效与替补、新编号公布、重启续跑
 ```
 
 ## 运行
@@ -124,6 +195,10 @@ python3 examples/review_merge_demo.py /tmp/review-data --replay
 # 补课示例：课程设置 -> 凭证 -> 候补订位 -> 达标递补 -> 开场/课后更正
 python3 examples/makeup_demo.py /tmp/makeup-data
 python3 examples/makeup_demo.py /tmp/makeup-data --replay
+
+# 作业双评示例：登记批次 -> 双评取整/仲裁令牌 -> 公布领取 -> 回避级联失效/替补 -> 重启续跑
+python3 examples/grading_demo.py /tmp/grading-data
+python3 examples/grading_demo.py /tmp/grading-data --replay
 ```
 
 ## 复习剪辑单与发布 API
@@ -172,6 +247,9 @@ svc.fetch_review("CLASS-A", pub["publish_id"])  # 按当前权限领取固定内
 - `<课堂号>.index.json` / `.sha256`：锁定时的录制索引及其摘要
 - `<课堂号>.supplement-NNN.json`：锁定后产生的补充记录（每份独立、只追加）
 - 剪辑单版本、班级可见名单、复习版发布均写入同一事件日志，重启后重放恢复
+- `grading.events.jsonl`：作业批次、回避关系、评阅指派/评分、仲裁指派/裁决、
+  失效事件与成绩发布的权威日志（命令级原子批次行）；
+  `grading.events.jsonl.rejected.jsonl` 记录评阅流程被拒命令与原因码
 - `transcript.txt` / `demo-result.json`：人类可读回放与机读结果
 
 ## 关键不变式（测试守护）
@@ -184,3 +262,10 @@ svc.fetch_review("CLASS-A", pub["publish_id"])  # 按当前权限领取固定内
 6. 剪辑单只引用锁定索引：补充记录不参与选段命中，也不改变已发布复习版的内容。
 7. 复习版的内容与顺序固定在发布时；权限在每次领取时按当前状态重新校验整份。
 8. 冲突提交不改变当前剪辑单；每次编辑、发布、领取都在锁内看到一次完整状态。
+9. 评阅/仲裁/领取视图按调用身份与匿名边界裁剪：评阅人不见作者与另一评阅人，
+   仲裁人只见两份匿名评分单，成绩报告不含任何评阅人/仲裁人身份。
+10. 仲裁令牌绑定具体一对评分（指派编号+分数）；评分对一旦因回避级联改变，
+    旧仲裁立即作废，替补即使给出相同分数也只能走新令牌、新仲裁。
+11. 发布编号的可领取性在每次领取时沿依据链实时校验：任一采用的评分/仲裁
+    失效，原编号立即停止领取；重新定分只产生新编号，历次发布与失效原因
+    永久可审计；撤销回避不复活旧指派，旧编号迟到提交永远被拒。

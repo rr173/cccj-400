@@ -290,6 +290,163 @@ class CourseTransaction(Event):
     effects: tuple      # 内部效果的 event_to_dict()，按发生顺序
 
 
+# ---------------------------------------------------------------------------
+# 作业双评 / 分歧仲裁 / 成绩公布
+#
+# 一条评阅流程的事实链：
+#   GradingBatchRegistered（作业、作者、评分项满分/允许分差）
+#   -> GradingBatchStarted（开始评阅，规则固定）
+#   -> RecusalChanged（回避关系，可随时登记/撤销）
+#   -> ReviewAppointmentMade（两名不同评阅人，各占一个槽位）
+#   -> ReviewScoreSubmitted（每份有效指派一份完整整数分项评分）
+#   -> AppointmentInvalidated（新增回避等导致指派立即失效，连带仲裁作废）
+#   -> ArbitrationAppointmentMade（按一对评分的 pair_token 指派仲裁人）
+#   -> ArbitrationSubmitted（凭同一个 pair_token 只为超差项定分）
+#   -> GradePublished（全部定分后公布，编号每次新递增）
+#
+# 这些事件只描述评阅流程，绝不改写课堂录制事实。
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class GradingBatchRegistered(Event):
+    """教务为已锁定课堂登记的一批作业与评分规则。
+
+    works 为有序作业：{"work_id", "anon_code", "authors": (作者id...), "body"}；
+    items 为有序评分项：{"item_id", "label", "max_score", "tolerance"}。
+    登记即落盘；GradingBatchStarted 之后作业/作者/规则不再改变。
+    """
+
+    batch_id: str
+    classroom_id: str
+    registrar_id: str
+    works: tuple
+    items: tuple
+
+
+@dataclass(frozen=True)
+class GradingBatchStarted(Event):
+    """批次开始评阅：规则摘要固定，此后可指派评阅人。"""
+
+    batch_id: str
+    registrar_id: str
+    rule_digest: str
+
+
+@dataclass(frozen=True)
+class RecusalChanged(Event):
+    """登记（active=True）或撤销（active=False）某人与某位作者的回避关系。
+
+    登记的级联失效效果由同一条原子批次里的 AppointmentInvalidated 记录。
+    """
+
+    person_id: str
+    author_id: str
+    active: bool
+
+
+@dataclass(frozen=True)
+class ReviewAppointmentMade(Event):
+    """给一份作业指派一名评阅人，占据槽位 slot（1/2）。
+
+    appointment_id 全局递增（RA-n）；同一槽位旧指派失效后可派替补，
+    产生新的 appointment_id，旧编号的迟到提交仍被拒绝。
+    """
+
+    appointment_id: str
+    batch_id: str
+    work_id: str
+    reviewer_id: str
+    slot: int
+    seq: int
+
+
+@dataclass(frozen=True)
+class ReviewScoreSubmitted(Event):
+    """某条有效评阅指派提交的一份完整整数分项评分。
+
+    scores 为按评分项顺序的 ({"item_id", "score"}, ...)；
+    score_digest 是对指派编号与分项分数的规范化指纹。
+    """
+
+    appointment_id: str
+    work_id: str
+    reviewer_id: str
+    scores: tuple
+    score_digest: str
+
+
+@dataclass(frozen=True)
+class ArbitrationAppointmentMade(Event):
+    """教务针对当前一对有效评分指派仲裁人。
+
+    pair_token 标识仲裁所依据的那一对评分（含两条指派编号与全部分项分数）；
+    pair_appointment_ids 为这对评分的两条评阅指派；disputed_items 为超差项。
+    仲裁人视图只给匿名正文与两份匿名评分，不含任何人身份。
+    """
+
+    arbitration_id: str
+    work_id: str
+    arbitrator_id: str
+    pair_token: str
+    pair_appointment_ids: tuple
+    pair_sheets: tuple
+    disputed_items: tuple
+    seq: int
+
+
+@dataclass(frozen=True)
+class ArbitrationSubmitted(Event):
+    """仲裁人提交裁决：只覆盖超出允许分差的评分项。
+
+    必须原样回传指派时看到的 pair_token；服务端确认它仍是当前那一对评分。
+    """
+
+    arbitration_id: str
+    work_id: str
+    arbitrator_id: str
+    pair_token: str
+    scores: tuple
+    score_digest: str
+
+
+@dataclass(frozen=True)
+class AppointmentInvalidated(Event):
+    """一条评阅/仲裁指派失效（不可继续采用其已交评分或裁决）。
+
+    reason_code:
+      RECUSAL_ADDED     新增回避命中该指派人（或仲裁人本人）与作业任一作者；
+      BASE_PAIR_BROKEN  仲裁所依据的评分对中有评阅指派失效，原仲裁连带作废。
+    detail 记录命中的回避关系或被打破的评分对，供教务审计失效原因。
+    """
+
+    appointment_id: str
+    work_id: str
+    kind: str
+    reason_code: str
+    detail: dict
+
+
+@dataclass(frozen=True)
+class GradePublished(Event):
+    """全部评分项定分后教务公布一次成绩（分项 + 总分）。
+
+    publication_id 全局递增（PG-n）；重新定分后另行公布使用新编号。
+    basis 为每个评分项的直接依据：一致项指向两条评阅指派，
+    仲裁项指向一条仲裁指派；领取时沿依据链实时校验是否仍有效。
+    成绩报告本身不含评阅人/仲裁人身份。
+    """
+
+    publication_id: str
+    work_id: str
+    batch_id: str
+    registrar_id: str
+    item_scores: tuple
+    total: int
+    basis: tuple
+    basis_refs: tuple
+    report_digest: str
+
+
 _REGISTRY: dict[str, type] = {}
 
 

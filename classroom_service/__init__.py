@@ -15,6 +15,8 @@ from .attendance import attendance_seconds, merge_intervals, union_seconds
 from .clock import ClassroomClock, Interval
 from .content import Content
 from .course import MakeupCoordinator
+from .gradebook import GradebookCoordinator
+from .grading import GradingState, ItemRule, work_projection
 from .editing import (
     MergeConflict,
     MergeResult,
@@ -43,6 +45,10 @@ __all__ = [
     "ClassroomService",
     "ServiceError",
     "MakeupCoordinator",
+    "GradebookCoordinator",
+    "GradingState",
+    "ItemRule",
+    "work_projection",
     "CourseState",
     "SessionSpec",
     "attendance_seconds",
