@@ -138,6 +138,11 @@ class ClassroomService:
     # ------------------------------------------------------------------
 
     def _reload(self) -> None:
+        if not os.path.exists(self.store.path):
+            # 课堂可以晚于课程创建（例如补课场次的课堂服务由协调器开场时建立）；
+            # 空日志是合法的「尚未开始」状态，CRLF/缺失文件都不应报错。
+            self._supplement_counter = len(self._list_supplement_files())
+            return
         for event in self.store.load():
             self._apply(event)
         if self._locked:
@@ -269,6 +274,48 @@ class ClassroomService:
     @property
     def events(self) -> tuple[Event, ...]:
         return tuple(self._events)
+
+    @property
+    def classroom_id(self) -> str | None:
+        return self._classroom_id
+
+    @property
+    def start_wall(self) -> int | None:
+        first = next(
+            (e for e in self._events if type(e).__name__ == "ClassStarted"),
+            None,
+        )
+        return first.wall_at if first else None
+
+    @property
+    def lock_wall(self) -> int | None:
+        return self._lock_wall
+
+    @property
+    def lock_clock(self) -> int | None:
+        return self._lock_clock
+
+    def running_spans(self, wall_until: int | None = None) -> list[tuple[int, int]]:
+        """课堂钟处于 running 状态的墙钟区间（左闭右开）。
+
+        最后一个开放区间的终点取「锁定墙上时间」或调用方给的当前时间；
+        暂停期不在其中，因此补课出勤不会把暂停秒数算入。
+        """
+        if self._clock is None:
+            return []
+        end_cap = self._lock_wall if self._locked else wall_until
+        spans: list[tuple[int, int]] = []
+        for interval in self._clock.intervals:
+            start = interval.wall_start
+            end = interval.wall_end
+            if end is None:
+                end = end_cap
+            if end is None:
+                continue
+            if end > start:
+                spans.append((start, end))
+        return spans
+
 
     def _require_started(self) -> None:
         if self._clock is None:

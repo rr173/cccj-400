@@ -27,25 +27,79 @@
 | 并发编辑/发布/领取状态完整 | `ClassroomService._lock` + `_serialized` | 每条命令在进程内串行化，读到的是一次完整状态 |
 | 剪辑/权限不改写原录制 | 新事件类型不产生 `DisplayFact` | 原索引摘要与锁定后补充记录均不受影响 |
 
+## 补课到达标流程
+
+一门课关联一个原课堂和若干补课课堂（每场补课都用现有课堂服务真实开场）。
+教务为原课与每场补课各设门槛，为每场补课登记开场前可预订的名额上限。
+
+| 需求 | 实现位置 | 说明 |
+| --- | --- | --- |
+| 课程登记：原课 + 补课场次 + 门槛/名额 | `MakeupCoordinator.configure_course` / `set_threshold` / `set_capacity` | 一条原子批次写入 `MakeupPlanConfigured` + 各场 `MakeupThresholdSet` |
+| 按凭证编号录入/更正/撤销在线区间 | `put_credential` / `revoke_credential` | 凭证学员与课次固定，整条区间替换；区间为左闭右开墙钟秒 |
+| 锁定后结算出勤秒数 | `attendance.attendance_seconds` | 只算 [开场, 锁定] 且课堂钟 running 的墙钟；暂停期不计 |
+| 换设备/同时在线重叠只计一次 | `attendance.union_seconds` | 同一学员全部凭证按区间并集去重 |
+| 课后补交/更正/撤销，结果随之更新 | `_settle` / `student_status` | 结算读课堂锁定的 `lock_wall` 边界，锁定后仍可重算 |
+| 原课锁定且未达标才能申请 | `submit_application` | 未锁定 `CLASSROOM_NOT_LOCKED`；已达标 `STUDENT_ALREADY_PASSED` |
+| 按提交先后填补第一个未开场空位 | `makeup.plan_bookings` | 按申请 `seq` 排序，取名单上第一个可容纳场次 |
+| 已订座位保留，不因更偏好空位改订 | `plan_bookings` 跳过已有订位者 | 后来释放的空位只递给尚无订位的人 |
+| 取消候补 / 取消未开场订位 | `cancel_application` / `cancel_seat` | 开场后订位冻结（`SEAT_FROZEN_AT_START`） |
+| 原课更正达标 → 自动取消并立即递补 | `_settle` 的 `CANCEL_ON_PASS` 分支 | 取消候补 + 未开场订位，同一原子批次里按顺序递补 |
+| 重新未达标可重新申请 | 新 `MakeupApplicationSubmitted`（新 `seq`） | 按新提交时间重新排队 |
+| 候补场次全部开场 → 申请结束 | `_refresh_endings` | 状态转为 `exhausted` |
+| 开场即冻结实际占席名单 | `start_session` + `MakeupSessionStarted` | 名单快照落课程日志；之后原课更正不会释放座位 |
+| 已占席者其它场次不再受理 | `CourseState.accepts` | 进入任一占席名单后其余场次拒绝 |
+| 补课锁定后仅占席学员可凭该场达标 | `course_passed` + `_session_seconds` | 未占席者该场秒数恒为 0 |
+| 原课或占席那场单独达标即课程达标 | `makeup.course_passed` | 两堂课秒数不相加 |
+| 教务查看秒数/安排/达标 | `student_status` / `status` / `application_status` | 只读查询，不在读侧触发写入 |
+| 命令并发对应完整操作先后 | `CourseTransaction` + `_serialized` | 每条命令的全部效果单行原子落盘，锁内串行 |
+| 中断重启保留已确认结果 | `storage.load` 跳过截断行 + `_restore_classrooms` | 截断命令视为未生效；已开场场次按快照补开课堂 |
+| 已有录制/复习版继续可用 | 补课事件不产生 `DisplayFact` | 原索引、补充记录、剪辑单与发布均不受影响 |
+
+```python
+co = MakeupCoordinator(EventStore(".../course.events.jsonl"), classroom_factory)
+co.configure_course("C-204", "C-204-ORIG", [
+    {"session_id": "MK-A", "classroom_id": "C-204-MK-A", "capacity": 2},
+    {"session_id": "MK-B", "classroom_id": "C-204-MK-B", "capacity": 2},
+], original_threshold=120, session_thresholds={"C-204-MK-A": 60, "C-204-MK-B": 60})
+
+co.put_credential("V-1", "stu-1", "C-204-ORIG", 0, 60)   # 左闭右开
+co.put_credential("V-1", "stu-1", "C-204-ORIG", 0, 90)   # 更正（学员/课次固定）
+co.revoke_credential("V-1")
+orig.lock("director", wall_now=200)          # 锁定后才结算
+co.refresh()
+co.submit_application("stu-2", ["MK-A", "MK-B"])         # 有序名单 = 偏好
+co.cancel_seat("stu-2", "MK-B")                          # 未开场的订位
+co.start_session("MK-A", wall_now=300, screens={"main": "DEV-MKA"})
+co.student_status("stu-2")                   # 秒数 / 安排 / 达标结果
+```
+
+补课状态与凭证都在同一课程日志中重放；结算与候补调度只依赖日志里的
+顺序与快照，不读当前墙上时间，因此重启前后完全一致。
+
+
 ## 目录结构
 
 ```
 classroom_service/
   clock.py      课堂钟状态机（running/paused、区间切分、快照恢复）
   content.py    字幕/投影片段内容值对象
-  events.py     不可变事件与设备证据 Proof（含指纹）
-  storage.py    追加写事件日志与拒绝审计日志（JSONL）
+  events.py     不可变事件与设备证据 Proof（含指纹）；补课事件与原子批次
+  storage.py    追加写事件日志与拒绝审计日志（JSONL，支持单行原子批次）
   index.py      录制索引投影、规范化 JSON 与摘要
   editing.py    剪辑单值对象、选段、三方合并与冲突（纯函数，不读服务状态）
   service.py    命令处理、证据校验、fencing、锁定与补充记录；剪辑/权限/发布
+  attendance.py 出勤秒数结算（凭证 ∩ running ∩ [开场,锁定]，区间并集去重）
+  makeup.py     补课值对象、课程状态、课程达标判定与候补调度（纯函数）
+  course.py     补课协调器：课程设置/凭证/申请/订位/开场，事件重放与原子批次
   playback.py   确定性回放转录、时间线、区间角色标注
   sim.py        模拟设备与可延迟送达的网络
   demo.py       端到端剧情演示（双屏、两个暂停周期）
   repro_check.py 两次独立运行 + 隔离模式重放的摘要比对
-  tests/        55 个单元测试（含合并冲突、权限与并发）
+  tests/        70 个单元测试（含合并冲突、权限、并发、补课与中断恢复）
 examples/
   quickstart.py 最小 API 用法
   review_merge_demo.py 复习剪辑单：合并、发布、权限调整、重启重放
+  makeup_demo.py 教务视角：补课申请、候补订位、达标递补、课后更正、重启重放
 ```
 
 ## 运行
@@ -66,6 +120,10 @@ python3 -m classroom_service.repro_check
 # 复习剪辑单示例：两名助教合并 -> 发布 -> 教务改权限 -> 重启重放
 python3 examples/review_merge_demo.py /tmp/review-data
 python3 examples/review_merge_demo.py /tmp/review-data --replay
+
+# 补课示例：课程设置 -> 凭证 -> 候补订位 -> 达标递补 -> 开场/课后更正
+python3 examples/makeup_demo.py /tmp/makeup-data
+python3 examples/makeup_demo.py /tmp/makeup-data --replay
 ```
 
 ## 复习剪辑单与发布 API

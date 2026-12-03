@@ -11,8 +11,10 @@
    内容固定、领取时按当前权限整份校验。
 """
 
+from .attendance import attendance_seconds, merge_intervals, union_seconds
 from .clock import ClassroomClock, Interval
 from .content import Content
+from .course import MakeupCoordinator
 from .editing import (
     MergeConflict,
     MergeResult,
@@ -21,6 +23,7 @@ from .editing import (
     merge_edit_lists,
 )
 from .events import Event, event_from_dict
+from .makeup import CourseState, SessionSpec
 from .service import ClassroomService, ServiceError
 from .index import build_recording_index, index_digest
 from .playback import render_transcript, segment_role
@@ -39,6 +42,12 @@ __all__ = [
     "merge_edit_lists",
     "ClassroomService",
     "ServiceError",
+    "MakeupCoordinator",
+    "CourseState",
+    "SessionSpec",
+    "attendance_seconds",
+    "merge_intervals",
+    "union_seconds",
     "index_digest",
     "build_recording_index",
     "render_transcript",

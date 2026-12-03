@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
-from typing import get_args, get_origin, get_type_hints
+from typing import get_origin, get_type_hints
 
 from .content import Content
 
@@ -160,6 +160,136 @@ class ReviewPublished(Event):
     segments: tuple
 
 
+# ---------------------------------------------------------------------------
+# 补课流程
+#
+# 一门课 = 一个原课堂 + 若干补课课堂（用现有课堂服务各开一场）。
+# 以下事件只描述「门槛/名额/凭证/申请/订位/开场」，不改写原录制事实。
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MakeupPlanConfigured(Event):
+    """课程级补课设置：原课堂 + 补课场次 + 各场门槛/名额。
+
+    sessions 为有序的场次规格：{"session_id", "classroom_id", "capacity"}
+    另记 original_threshold；每场的补课门槛用 MakeupThresholdSet 记。
+    """
+
+    course_id: str
+    original_classroom_id: str
+    original_threshold: int
+    sessions: tuple
+
+
+@dataclass(frozen=True)
+class MakeupThresholdSet(Event):
+    """给某次课堂（原课或某场补课）设出勤门槛（秒）。"""
+
+    course_id: str
+    classroom_id: str
+    threshold: int
+
+
+@dataclass(frozen=True)
+class AttendanceCredentialPut(Event):
+    """教务录入/更正一条学员在课堂的在线凭证。
+
+    凭证编号 credential_id 在课程内唯一；学员与课次固定，只有区间可更正。
+    interval 为左闭右开墙钟秒 [start, end)。
+    """
+
+    course_id: str
+    credential_id: str
+    student_id: str
+    classroom_id: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class AttendanceCredentialRevoked(Event):
+    """撤销一条凭证。"""
+
+    course_id: str
+    credential_id: str
+
+
+@dataclass(frozen=True)
+class MakeupApplicationSubmitted(Event):
+    """学员提交补课申请：有序场次名单（按偏好）。
+
+    seq 为课程内的提交序号，全局递增；候补排队只看这个序号。
+    """
+
+    course_id: str
+    application_id: str
+    student_id: str
+    seq: int
+    session_ids: tuple
+
+
+@dataclass(frozen=True)
+class MakeupApplicationCancelled(Event):
+    """学员取消候补申请（同时释放其尚未开场的订位）。
+
+    reason 区分本人取消与「原课已达标」的服务端自动取消。
+    """
+
+    course_id: str
+    application_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class MakeupSeatBooked(Event):
+    """把某学员订到某场补课（同一申请的延续，或空位补递）。"""
+
+    course_id: str
+    application_id: str
+    session_id: str
+    student_id: str
+
+
+@dataclass(frozen=True)
+class MakeupSeatCancelled(Event):
+    """学员取消尚未开场的订位（该场对该申请不再受理）。"""
+
+    course_id: str
+    application_id: str
+    session_id: str
+    student_id: str
+
+
+@dataclass(frozen=True)
+class MakeupSessionStarted(Event):
+    """补课开场：当时的订位名单固定为该场实际占席名单。
+
+    seat_applications 记录每个占席学员来自哪份申请（重放时无需再推断）；
+    screens/controllers 供恢复时补开对应的课堂服务（课程日志是提交点）。
+    """
+
+    course_id: str
+    session_id: str
+    classroom_id: str
+    seats: tuple
+    capacity: int
+    seat_applications: tuple
+    screens: dict
+    controllers: tuple
+
+
+@dataclass(frozen=True)
+class CourseTransaction(Event):
+    """一条教务命令的全部效果，作为一个原子批次落盘。
+
+    事件日志中每条命令只写一行；进程中断时该行要么完整存在（命令完整生效），
+    要么不存在/被截断（命令尚未生效），重放不会看到半条命令的效果。
+    """
+
+    command: str
+    effects: tuple      # 内部效果的 event_to_dict()，按发生顺序
+
+
 _REGISTRY: dict[str, type] = {}
 
 
@@ -213,3 +343,14 @@ def event_from_dict(data: dict) -> Event:
         else:
             kwargs[f.name] = raw
     return cls(**kwargs)
+
+
+def expand_event(event: Event) -> list[Event]:
+    """把原子批次（CourseTransaction）展开成内部事件序列。
+
+    日志里的每条命令仍是一行，但重放时按效果逐条应用；
+    单条事件原样返回。内部事件即使单独成行也保持同样的语义。
+    """
+    if isinstance(event, CourseTransaction):
+        return [event_from_dict(e) for e in event.effects]
+    return [event]
